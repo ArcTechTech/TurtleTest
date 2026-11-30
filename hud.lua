@@ -9,7 +9,7 @@
 -- tunnel gets a new url, so when dials keep failing the reconnect loop
 -- re-reads that file and adopts the endpoint it carries now. everything
 -- runs on github + the auto-managed cloudflare tunnel, nothing else.
-local WS_URLS = { "wss://livestock-loaded-trip-dosage.trycloudflare.com/turtle" }
+local WS_URLS = { "wss://bouquet-realize-table-packard.trycloudflare.com/turtle" }
 local WS_URL = WS_URLS[1]
 local GITHUB_SRC =
     "https://raw.githubusercontent.com/ArcTechTech/TurtleTest/main/hud.lua"
@@ -463,7 +463,15 @@ end
 --- never bake it into the block map (filtered centrally in addBlock too).
 local function peerInDir(dir)
     local name = doInspect(dir)
-    return name ~= nil and name:find("computercraft:turtle", 1, true) ~= nil
+    if not name then return false end
+    local n = name:lower()
+    -- every CC turtle variant: turtle_normal, turtle_advanced, old "turtle"
+    if n:find("computercraft:turtle", 1, true) then return true end
+    -- defensive: any block literally named a turtle (modded variants)
+    if n:find("turtle", 1, true) and
+            (n:find("computercraft", 1, true) or n:find("turtle_normal", 1, true)
+             or n:find("turtle_advanced", 1, true)) then return true end
+    return false
 end
 
 --- Break the block in `dir`; records what was there and marks the cell air.
@@ -1899,7 +1907,9 @@ local function runCmd(cmd, a)
                             -- crop we carry no seed for
                             status = "farm: harvesting"
                             dirtyState = true
-                            if turtle.digDown() then
+                            -- never dig a peer turtle parked on the crop cell
+                            -- (raw turtle.digDown would bypass digBlock's guard)
+                            if not peerInDir("down") and turtle.digDown() then
                                 harvested = harvested + 1
                                 addBlock(cx, y, cz, "minecraft:air")
                             end
