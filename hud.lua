@@ -9,7 +9,7 @@
 -- tunnel gets a new url, so when dials keep failing the reconnect loop
 -- re-reads that file and adopts the endpoint it carries now. everything
 -- runs on github + the auto-managed cloudflare tunnel, nothing else.
-local WS_URLS = { "wss://calm-becoming-moses-pose.trycloudflare.com/turtle" }
+local WS_URLS = { "wss://livestock-loaded-trip-dosage.trycloudflare.com/turtle" }
 local WS_URL = WS_URLS[1]
 local GITHUB_SRC =
     "https://raw.githubusercontent.com/ArcTechTech/TurtleTest/main/hud.lua"
@@ -1374,6 +1374,7 @@ local function runCmd(cmd, a)
             return false, "set home first (sethome)"
         end
         local tall = a.tall ~= false
+        local deep = a.deep == true       -- also mine the cell BELOW (3 tall)
         scanMode = a.scan or "walls"
 
         -- DESCEND MODE: dig straight down from home in a shaft, mine the
@@ -1635,6 +1636,7 @@ local function runCmd(cmd, a)
                     dirtyState = true
                     fails = 0
                     if tall then digBlock("up") end
+                    if deep then digBlock("down") end
                     steps = steps + 1
                     -- peek around the side walls for embedded ores
                     if scanMode ~= "off" and steps % 4 == 3 then
@@ -1642,6 +1644,15 @@ local function runCmd(cmd, a)
                     end
                     advance()
                 else
+                    -- skip cells already cleared on an earlier pass: the
+                    -- `seen` map records mined cells as air, so walking to
+                    -- them again is wasted fuel (the "stuck re-walking the
+                    -- grid" problem). Treat as a soft skip, not a failure.
+                    local cellKey = bkey(tx, ty, tz)
+                    if seen[cellKey] == "minecraft:air" then
+                        advance()
+                        steps = steps + 1
+                    else
                     status = "autoMine: grid walking"
                     dirtyState = true
                     local okM, errM = pcall(goTo, tx, ty, tz)
@@ -1663,6 +1674,7 @@ local function runCmd(cmd, a)
                             end
                             advance()
                         end
+                    end
                     end
                 end
             end

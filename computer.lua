@@ -15,7 +15,7 @@
 -- computercraft:computer_* blocks, and turtles only see left/right upgrades.
 -- No world interaction, no commands, no keys - just a 10s heartbeat so the
 -- server (which drops units after 20s of silence) keeps it online.
-local WS_URL = "wss://calm-becoming-moses-pose.trycloudflare.com/computer"
+local WS_URL = "wss://livestock-loaded-trip-dosage.trycloudflare.com/computer"
 local TOKEN = "447004d3aa68ca41"
 
 local args = { ... }
@@ -103,6 +103,8 @@ local gotWelcome = false   -- set once the server welcomes a session
 
 -- Redstone output support (same surface as the turtle agent).
 local redTimers = {}
+local sequences = {}          -- active on/off patterns
+local seqTimer = nil          -- 0.1s tick that advances sequences
 local RS_SIDES = { "front", "back", "left", "right", "top", "bottom" }
 local function normSide(s)
     s = tostring(s or "front"):lower()
@@ -140,12 +142,38 @@ local function redState()
     return out
 end
 
+-- Current redstone INPUT levels (Create machines/sensors can drive us).
+local function redInputs()
+    local out = {}
+    for _, s in ipairs(RS_SIDES) do
+        local ok, lv = pcall(function()
+            return redstone.getAnalogInput and redstone.getAnalogInput(s) or
+                (redstone.getInput(s) and 15 or 0)
+        end)
+        if ok and tonumber(lv) and tonumber(lv) > 0 then out[s] = tonumber(lv) end
+    end
+    return out
+end
+
+-- Adjacent blocks exposed as CC peripherals, e.g. Create contraptions with
+-- peripheral blocks, monitors, chests. side -> type.
+local function peripherals()
+    local out = {}
+    for _, name in ipairs(peripheral.getNames()) do
+        local ok, ty = pcall(peripheral.getType, name)
+        if ok and ty then out[name] = tostring(ty) end
+    end
+    return out
+end
+
 local function pushState()
     push({
         t = "state", name = NAME, label = os.getComputerLabel(),
         kind = "computer", status = statusText(),
         wake = wakeInfo,
         redstone = redState(),
+        redInput = redInputs(),
+        peripherals = peripherals(),
         cid = CID,
     })
 end
@@ -187,8 +215,32 @@ local function handleMessage(raw)
             redSet(side, a.level ~= nil and a.level or true)
             redTimers[os.startTimer(secs)] = { side = side, level = false }
             ok, msg = true, string.format("pulsing %s for %.2fs", side, secs)
+        elseif c == "redall" then
+            -- set every side at once (level 0..15 or boolean)
+            local level = a.level ~= nil and a.level or true
+            for _, s in ipairs(RS_SIDES) do redSet(s, level) end
+            ok, msg = true, "all sides set"
+        elseif c == "redseq" then
+            -- timed on/off pattern for Create contraptions:
+            --   a.side, a.on (secs), a.off (secs), a.repeat (count, 0 = forever)
+            local side = normSide(a.side)
+            local onS = math.max(0.05, math.min(30, tonumber(a.on) or 0.5))
+            local offS = math.max(0.05, math.min(30, tonumber(a.off) or 0.5))
+            local reps = math.max(0, math.min(1000, math.floor(tonumber(a["repeat"]) or 1)))
+            local level = a.level ~= nil and a.level or true
+            -- A sequence is driven by a short ticking timer so the pattern is
+            -- unambiguous: on for `on`s, off for `off`s, repeat `reps` times
+            -- (0 = forever). Each entry stores its accumulated elapsed time.
+            redSet(side, level)
+            if not seqTimer then seqTimer = os.startTimer(0.1) end
+            sequences[#sequences + 1] = {
+                side = side, on = onS, off = offS, left = reps,
+                level = level, phase = "on", elapsed = 0 }
+            ok, msg = true, string.format("seq %s %.2fs on / %.2fs off x%d",
+                side, onS, offS, reps)
         elseif c == "getredstone" then
-            ok, msg, data = true, "ok", { redstone = redState() }
+            ok, msg, data = true, "ok", { redstone = redState(),
+                input = redInputs(), peripherals = peripherals() }
         end
         push({ t = "result", seq = m.seq, ok = ok, msg = msg, data = data })
         if ok then pushState() end
@@ -211,6 +263,40 @@ local function reader()
             redTimers[ev[2]] = nil
             redSet(p.side, p.level)
             pushState()
+            if not flushOutbox() then return end
+        elseif e == "timer" and ev[2] == seqTimer then
+            -- advance each active pattern by 0.1s, flipping on/off phases
+            for i = #sequences, 1, -1 do
+                local sq = sequences[i]
+                sq.elapsed = sq.elapsed + 0.1
+                local span = (sq.phase == "on") and sq.on or sq.off
+                if sq.elapsed >= span then
+                    sq.elapsed = 0
+                    if sq.phase == "on" then
+                        sq.phase = "off"
+                        redSet(sq.side, false)
+                    else
+                        if sq.left > 0 then
+                            sq.left = sq.left - 1
+                            if sq.left == 0 then
+                                table.remove(sequences, i)
+                            else
+                                sq.phase = "on"
+                                redSet(sq.side, sq.level)
+                            end
+                        else
+                            sq.phase = "on"   -- left==0: repeat forever
+                            redSet(sq.side, sq.level)
+                        end
+                    end
+                    pushState()
+                end
+            end
+            if #sequences == 0 then
+                seqTimer = nil
+            else
+                seqTimer = os.startTimer(0.1)
+            end
             if not flushOutbox() then return end
         elseif e == "timer" and ev[2] == timer then
             tick = tick + 1
@@ -271,7 +357,7 @@ local function refreshEndpoint()
     local u = body:match('local%s+WS_URL%s*=%s*"([^"]+)"')
     local t = body:match('local%s+TOKEN%s*=%s*"([^"]+)"')
     local changed = false
-    if u and u ~= "wss://calm-becoming-moses-pose.trycloudflare.com/computer" and u ~= WS_URL then
+    if u and u ~= "wss://livestock-loaded-trip-dosage.trycloudflare.com/computer" and u ~= WS_URL then
         WS_URL = u
         changed = true
     end
