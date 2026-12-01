@@ -13,7 +13,7 @@
 -- tunnel gets a new url, so when dials keep failing the reconnect loop
 -- re-reads that file and adopts the endpoint it carries now. everything
 -- runs on github + the auto-managed cloudflare tunnel, nothing else.
-local WS_URLS = { "wss://bouquet-realize-table-packard.trycloudflare.com/android" }
+local WS_URLS = { "wss://adrian-ingredients-dsc-stockings.trycloudflare.com/android" }
 local WS_URL = WS_URLS[1]
 local GITHUB_SRC =
     "https://raw.githubusercontent.com/ArcTechTech/TurtleTest/main/android.lua"
@@ -44,6 +44,8 @@ local seen = {}
 -- androids report ABSOLUTE world coords every tick - no odometry/odometer.
 local pos = { x = 0, y = 0, z = 0 }
 local known = false
+local facing = 0                      -- 0=N 1=E 2=S 3=W (from movement)
+local lastPos = nil
 local fuel = 0
 local fuelLimit = 10000        -- BaseAndroidEntity.maxFuel
 local health = 0
@@ -131,7 +133,18 @@ local function refresh()
         local x, y, z = tonumber(info.posX), tonumber(info.posY),
             tonumber(info.posZ)
         if x and y and z then
-            pos.x, pos.y, pos.z = math.floor(x), math.floor(y), math.floor(z)
+            local nx, ny, nz = math.floor(x), math.floor(y), math.floor(z)
+            -- derive a coarse heading from the last movement (the CC:Androids
+            -- sensor API has no facing field)
+            if lastPos then
+                local dx, dz = nx - lastPos.x, nz - lastPos.z
+                if dx > 0 then facing = 1
+                elseif dx < 0 then facing = 3
+                elseif dz > 0 then facing = 2
+                elseif dz < 0 then facing = 0 end
+            end
+            lastPos = { x = nx, y = ny, z = nz }
+            pos.x, pos.y, pos.z = nx, ny, nz
             known = true
         end
         if tonumber(info.health) then health = tonumber(info.health) end
@@ -156,6 +169,7 @@ local function pushState()
         t = "state", name = NAME, label = os.getComputerLabel(),
         fuel = fuel, fuelLimit = fuelLimit,
         pos = { x = pos.x, y = pos.y, z = pos.z }, known = known,
+        facing = facing,
         status = status, task = task, health = health, hand = hand,
         follow = followUUID ~= nil, seen = seen,
         atk = atkUUID and { uuid = atkUUID, name = atkName or "?" } or nil,
