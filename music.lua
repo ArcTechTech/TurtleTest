@@ -9,7 +9,7 @@
 -- Single event loop (no nested parallel/timedCall): blocking http.get calls
 -- happen only on this one coroutine, so websocket messages and heartbeat
 -- timers are never swallowed by a nested parallel event queue.
-local WS_URL = "wss://whether-sponsors-revised-angel.trycloudflare.com/music"
+local WS_URL = "wss://nasa-sega-cocktail-rugs.trycloudflare.com/music"
 local TOKEN = "447004d3aa68ca41"
 
 local args = { ... }
@@ -293,7 +293,7 @@ local function refreshEndpoint()
     local u = body:match('local%s+WS_URL%s*=%s*"([^"]+)"')
     local t = body:match('local%s+TOKEN%s*=%s*"([^"]+)"')
     local changed = false
-    if u and u ~= "wss://whether-sponsors-revised-angel.trycloudflare.com/music" and u ~= WS_URL then
+    if u and u ~= "wss://nasa-sega-cocktail-rugs.trycloudflare.com/music" and u ~= WS_URL then
         WS_URL = u
         changed = true
     end
