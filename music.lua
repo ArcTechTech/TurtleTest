@@ -9,7 +9,7 @@
 -- terreng/computercraft-streaming-music pattern: pull DFPWM chunks over
 -- http, decode with cc.audio.dfpwm, feed speaker.playAudio paced by the
 -- speaker_audio_empty event.
-local WS_URL = "wss://forum-log-requirements-beta.trycloudflare.com/music"
+local WS_URL = "wss://warcraft-configurations-hollywood-end.trycloudflare.com/music"
 local TOKEN = "447004d3aa68ca41"
 
 local args = { ... }
@@ -101,9 +101,9 @@ local decoder = require "cc.audio.dfpwm".make_decoder()
 
 -- ------------------------------------------------------------ play state --
 local playing = false
+local wantPlay = false        -- keep playing across websocket disconnects
 local curGen = nil            -- track generation the player is on
 local vol = 1.0
-local pitch = 1.0             -- 0.5x .. 2.0x (scales DFPWM bytes per play call)
 local stream = nil            -- open http handle for the current track
 local offset = 0              -- dfpwm bytes fed to the decoder
 local tlen = 0                -- track length in bytes
@@ -130,7 +130,7 @@ local function pushState()
     push({
         t = "state", name = NAME, label = os.getComputerLabel(),
         kind = "music", playing = playing, gen = curGen,
-        offset = offset, len = tlen, track = tname, vol = vol, pitch = pitch,
+        offset = offset, len = tlen, track = tname, vol = vol,
         speakers = #speakers, wake = wakeInfo,
     })
     dirtyState = false
@@ -170,6 +170,14 @@ end
 --- Silence everything and wake a player stuck waiting on a speaker.
 local function haltPlayback()
     playing = false
+    wantPlay = false
+    closeStream()
+    for _, sp in ipairs(speakers) do pcall(sp.stop) end
+    os.queueEvent("music_wake")
+end
+
+--- Pause audio for a websocket drop without forgetting that we were playing.
+local function suspendPlayback()
     closeStream()
     for _, sp in ipairs(speakers) do pcall(sp.stop) end
     os.queueEvent("music_wake")
@@ -179,13 +187,12 @@ end
 -- Pull -> decode -> playAudio, paced per speaker on speaker_audio_empty.
 -- A music_wake event (issued by pause/stop/new track) breaks the wait, so
 -- transport is always instant.
--- CC:Tweaked's speaker.playAudio rejects PCM larger than 131072 bytes
--- ("Audio data is too large"). DFPWM decodes to 16 PCM bytes per byte, so a
--- single play call may never exceed 8192 DFPWM bytes. Higher pitch is achieved
--- by feeding several such slices per playback window instead of one big one.
-local MAX_DFPWM_PER_CALL = 8192
+-- CC:Tweaked speakers accept up to 128*1024 8-bit samples per playAudio call.
+-- DFPWM packs 8 samples per byte, so 16*1024 DFPWM bytes is the exact max.
+local CHUNK_BYTES = 16 * 1024
 
 local function endOfStream()
+    closeStream()
     if playing and tlen > 0 and offset < tlen then
         -- the tunnel dropped the stream mid-track: raise so the player
         -- reopens it at `offset` instead of "finishing" the track early
@@ -193,7 +200,7 @@ local function endOfStream()
     end
     -- track finished cleanly
     playing = false
-    closeStream()
+    wantPlay = false
     dirtyState = true
 end
 
@@ -202,41 +209,31 @@ local function playChunk(thisGen)
         playing = false
         return
     end
-    -- Pitch without Lua resampling: consume pitch * baseline DFPWM bytes per
-    -- loop iteration, always in speaker-sized slices. The speaker plays PCM
-    -- at a fixed sample rate, so more bytes per window = higher pitch/speed.
-    local want = math.floor(MAX_DFPWM_PER_CALL * pitch + 0.5)
-    if want < 1024 then want = 1024 end
-    local left = want
-    while left > 0 do
-        local n = math.min(left, MAX_DFPWM_PER_CALL)
-        local chunk = stream.read(n)
-        if not chunk or #chunk == 0 then
-            endOfStream()
-            return
-        end
-        left = left - #chunk
-        offset = offset + #chunk
-        local pcm = decoder(chunk)
-        for _, sp in ipairs(speakers) do
-            local spName = peripheral.getName(sp)
-            while true do
-                local ok, queued = pcall(sp.playAudio, pcm, vol)
-                if not ok then
-                    log("speaker: " .. tostring(queued), "error")
-                    break
-                end
-                if queued then break end
-                parallel.waitForAny(
-                    function()
-                        repeat until
-                            select(2, os.pullEvent("speaker_audio_empty")) == spName
-                    end,
-                    function() os.pullEvent("music_wake") end)
-                if not playing or curGen ~= thisGen then return end
+    local chunk = stream.read(CHUNK_BYTES)
+    if not chunk or #chunk == 0 then
+        endOfStream()
+        return
+    end
+    offset = offset + #chunk
+    local pcm = decoder(chunk)
+    for _, sp in ipairs(speakers) do
+        local spName = peripheral.getName(sp)
+        while true do
+            local ok, queued = pcall(sp.playAudio, pcm, vol)
+            if not ok then
+                log("speaker: " .. tostring(queued), "error")
+                break
             end
+            if queued then break end
+            parallel.waitForAny(
+                function()
+                    repeat until
+                        select(2, os.pullEvent("speaker_audio_empty")) == spName
+                end,
+                function() os.pullEvent("music_wake") end)
             if not playing or curGen ~= thisGen then return end
         end
+        if not playing or curGen ~= thisGen then return end
     end
 end
 
@@ -244,6 +241,17 @@ local function player()
     while true do
         if playing and stream then
             playChunk(curGen)
+        elseif wantPlay and tlen > 0 and offset < tlen then
+            -- Reopen the HTTP stream after a tunnel/websocket drop and carry
+            -- on from the exact byte offset, instead of stopping the track.
+            decoder = require "cc.audio.dfpwm".make_decoder()
+            local ok = openStream(offset)
+            if ok then
+                playing = true
+                dirtyState = true
+            else
+                sleep(1)
+            end
         else
             os.pullEvent("music_wake")
         end
@@ -261,8 +269,6 @@ local function handleCmd(cmd, a)
         tlen = tonumber(a.len) or 0
         tname = tostring(a.name or "")
         vol = tonumber(a.vol) or vol
-        local p = tonumber(a.pitch)
-        if p then pitch = math.max(0.5, math.min(2.0, p)) end
         offset = 0
         local ok, err = openStream(0)
         if not ok then return false, err end
@@ -273,6 +279,7 @@ local function handleCmd(cmd, a)
             end
         end
         playing = true
+        wantPlay = true
         dirtyState = true
         os.queueEvent("music_wake")
         return true, "playing " .. tname
@@ -308,11 +315,9 @@ local function handleCmd(cmd, a)
         dirtyState = true
         return true, "volume " .. string.format("%.2f", vol)
     elseif cmd == "music_pitch" then
-        local p = tonumber(a.pitch)
-        if not p or p ~= p then return false, "need pitch" end
-        pitch = math.max(0.5, math.min(2.0, p))
-        dirtyState = true
-        return true, "pitch " .. string.format("%.2f", pitch) .. "x"
+        -- Pitch is applied server-side during DFPWM conversion (tempo is
+        -- preserved); no agent-side action needed.
+        return true, "pitch handled server-side"
     elseif cmd == "music_scan" then
         rescanSpeakers()
         dirtyState = true
@@ -420,7 +425,7 @@ local function refreshEndpoint()
     local u = body:match('local%s+WS_URL%s*=%s*"([^"]+)"')
     local t = body:match('local%s+TOKEN%s*=%s*"([^"]+)"')
     local changed = false
-    if u and u ~= "wss://forum-log-requirements-beta.trycloudflare.com/music" and u ~= WS_URL then
+    if u and u ~= "wss://warcraft-configurations-hollywood-end.trycloudflare.com/music" and u ~= WS_URL then
         WS_URL = u
         changed = true
     end
@@ -455,7 +460,8 @@ print("server: " .. WS_URL)
 local backoff = 1
 while true do
     local ok, err = pcall(session)
-    haltPlayback()
+    -- Keep playback state so the next session resumes mid-track.
+    suspendPlayback()
     if ws then pcall(ws.close) end
     ws = nil
     outbox = {}
