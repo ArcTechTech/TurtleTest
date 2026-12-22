@@ -9,7 +9,7 @@
 -- terreng/computercraft-streaming-music pattern: pull DFPWM chunks over
 -- http, decode with cc.audio.dfpwm, feed speaker.playAudio paced by the
 -- speaker_audio_empty event.
-local WS_URL = "wss://growing-specs-firm-antiques.trycloudflare.com/music"
+local WS_URL = "wss://posted-candles-fabulous-bryan.trycloudflare.com/music"
 local TOKEN = "447004d3aa68ca41"
 
 local args = { ... }
@@ -193,15 +193,18 @@ local CHUNK_BYTES = 16 * 1024
 
 local function endOfStream()
     closeStream()
-    if playing and tlen > 0 and offset < tlen then
-        -- the tunnel dropped the stream mid-track: raise so the player
-        -- reopens it at `offset` instead of "finishing" the track early
-        error("stream ended early (" .. offset .. "/" .. tlen .. ")", 0)
-    end
-    -- track finished cleanly
     playing = false
-    wantPlay = false
     dirtyState = true
+    if wantPlay and tlen > 0 and offset < tlen then
+        -- The tunnel dropped the HTTP stream mid-track. Leave wantPlay set so
+        -- reader() quietly reopens at `offset` on its next tick - raising here
+        -- would tear down the websocket session and cause a reconnect loop.
+        log("stream ended early at " .. offset .. "/" .. tlen .. " - retrying",
+            "warn")
+    else
+        -- track finished cleanly
+        wantPlay = false
+    end
 end
 
 local function playChunk(thisGen)
@@ -241,18 +244,9 @@ local function player()
     while true do
         if playing and stream then
             playChunk(curGen)
-        elseif wantPlay and tlen > 0 and offset < tlen then
-            -- Reopen the HTTP stream after a tunnel/websocket drop and carry
-            -- on from the exact byte offset, instead of stopping the track.
-            decoder = require "cc.audio.dfpwm".make_decoder()
-            local ok = openStream(offset)
-            if ok then
-                playing = true
-                dirtyState = true
-            else
-                sleep(1)
-            end
         else
+            -- Stream reopening lives in reader() (which owns the blocking
+            -- timedCall); doing it here would swallow websocket events.
             os.pullEvent("music_wake")
         end
     end
@@ -270,18 +264,18 @@ local function handleCmd(cmd, a)
         tname = tostring(a.name or "")
         vol = tonumber(a.vol) or vol
         offset = 0
-        local ok, err = openStream(0)
-        if not ok then return false, err end
         if #speakers == 0 then
             rescanSpeakers()
             if #speakers == 0 then
                 return false, "no speakers attached"
             end
         end
-        playing = true
+        playing = false
         wantPlay = true
         dirtyState = true
-        os.queueEvent("music_wake")
+        -- Let reader() open the HTTP stream (it owns timedCall, so heartbeat
+        -- timers can never be swallowed by a blocking request here).
+        os.queueEvent("music_reopen")
         return true, "playing " .. tname
     elseif cmd == "music_pause" then
         -- keep the decoder + offset: resume continues mid-track
@@ -295,12 +289,11 @@ local function handleCmd(cmd, a)
             decoder = require "cc.audio.dfpwm".make_decoder()
             offset = 0
         end
-        local ok, err = openStream(offset)
-        if not ok then return false, err end
-        playing = true
+        wantPlay = true
+        playing = false
         dirtyState = true
-        os.queueEvent("music_wake")
-        return true, "resumed at byte " .. tostring(offset)
+        os.queueEvent("music_reopen")
+        return true, "resuming at byte " .. tostring(offset)
     elseif cmd == "music_stop" then
         haltPlayback()
         decoder = require "cc.audio.dfpwm".make_decoder()
@@ -361,6 +354,15 @@ local function reader()
         local e = ev[1]
         if e == "music_flush" then
             if not flushOutbox() then return end
+        elseif e == "music_reopen" then
+            if wantPlay and not stream and tlen > 0 and offset < tlen then
+                decoder = require "cc.audio.dfpwm".make_decoder()
+                local ok = openStream(offset)
+                if ok then
+                    playing = true
+                    dirtyState = true
+                end
+            end
         elseif e == "timer" and ev[2] == timer then
             tick = tick + 1
             if #speakers == 0 then rescanSpeakers() end
@@ -371,6 +373,16 @@ local function reader()
             -- push at least every 10s even when nothing is happening
             if dirtyState or playing or tick % 10 == 0 then
                 pushState()
+            end
+            -- Reopen the audio stream after a tunnel/websocket drop, right
+            -- here in reader() so timedCall's event loop can't eat heartbeats.
+            if wantPlay and not stream and tlen > 0 and offset < tlen then
+                decoder = require "cc.audio.dfpwm".make_decoder()
+                local ok = openStream(offset)
+                if ok then
+                    playing = true
+                    dirtyState = true
+                end
             end
             if not flushOutbox() then return end
             timer = os.startTimer(1)
@@ -425,7 +437,7 @@ local function refreshEndpoint()
     local u = body:match('local%s+WS_URL%s*=%s*"([^"]+)"')
     local t = body:match('local%s+TOKEN%s*=%s*"([^"]+)"')
     local changed = false
-    if u and u ~= "wss://growing-specs-firm-antiques.trycloudflare.com/music" and u ~= WS_URL then
+    if u and u ~= "wss://posted-candles-fabulous-bryan.trycloudflare.com/music" and u ~= WS_URL then
         WS_URL = u
         changed = true
     end
