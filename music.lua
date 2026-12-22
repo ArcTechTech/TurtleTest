@@ -9,7 +9,7 @@
 -- terreng/computercraft-streaming-music pattern: pull DFPWM chunks over
 -- http, decode with cc.audio.dfpwm, feed speaker.playAudio paced by the
 -- speaker_audio_empty event.
-local WS_URL = "wss://rising-travels-montreal-stronger.trycloudflare.com/music"
+local WS_URL = "wss://immediate-sao-wage-reef.trycloudflare.com/music"
 local TOKEN = "447004d3aa68ca41"
 
 local args = { ... }
@@ -103,6 +103,7 @@ local decoder = require "cc.audio.dfpwm".make_decoder()
 local playing = false
 local curGen = nil            -- track generation the player is on
 local vol = 1.0
+local pitch = 1.0             -- 0.5x .. 2.0x (scales DFPWM bytes per play call)
 local stream = nil            -- open http handle for the current track
 local offset = 0              -- dfpwm bytes fed to the decoder
 local tlen = 0                -- track length in bytes
@@ -129,7 +130,7 @@ local function pushState()
     push({
         t = "state", name = NAME, label = os.getComputerLabel(),
         kind = "music", playing = playing, gen = curGen,
-        offset = offset, len = tlen, track = tname, vol = vol,
+        offset = offset, len = tlen, track = tname, vol = vol, pitch = pitch,
         speakers = #speakers, wake = wakeInfo,
     })
     dirtyState = false
@@ -183,7 +184,13 @@ local function playChunk(thisGen)
         playing = false
         return
     end
-    local chunk = stream.read(16384)
+    -- Pitch without any Lua resampling cost: feed the speaker PCM decoded
+    -- from more (higher pitch) or fewer (lower pitch) DFPWM bytes per call.
+    -- The speaker always plays PCM at its fixed sample rate, so consuming
+    -- pitch * baseline bytes per playback window shifts both pitch and speed.
+    local want = math.floor(8192 * pitch + 0.5)
+    if want < 1024 then want = 1024 elseif want > 16384 then want = 16384 end
+    local chunk = stream.read(want)
     if not chunk then
         if playing and tlen > 0 and offset < tlen then
             -- the tunnel dropped the stream mid-track: raise so the player
@@ -234,6 +241,8 @@ local function handleCmd(cmd, a)
         tlen = tonumber(a.len) or 0
         tname = tostring(a.name or "")
         vol = tonumber(a.vol) or vol
+        local p = tonumber(a.pitch)
+        if p then pitch = math.max(0.5, math.min(2.0, p)) end
         offset = 0
         local ok, err = openStream(0)
         if not ok then return false, err end
@@ -278,6 +287,12 @@ local function handleCmd(cmd, a)
         vol = math.max(0, math.min(3, v))
         dirtyState = true
         return true, "volume " .. string.format("%.2f", vol)
+    elseif cmd == "music_pitch" then
+        local p = tonumber(a.pitch)
+        if not p or p ~= p then return false, "need pitch" end
+        pitch = math.max(0.5, math.min(2.0, p))
+        dirtyState = true
+        return true, "pitch " .. string.format("%.2f", pitch) .. "x"
     elseif cmd == "music_scan" then
         rescanSpeakers()
         dirtyState = true
@@ -385,7 +400,7 @@ local function refreshEndpoint()
     local u = body:match('local%s+WS_URL%s*=%s*"([^"]+)"')
     local t = body:match('local%s+TOKEN%s*=%s*"([^"]+)"')
     local changed = false
-    if u and u ~= "wss://rising-travels-montreal-stronger.trycloudflare.com/music" and u ~= WS_URL then
+    if u and u ~= "wss://immediate-sao-wage-reef.trycloudflare.com/music" and u ~= WS_URL then
         WS_URL = u
         changed = true
     end
