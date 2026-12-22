@@ -9,7 +9,7 @@
 -- Single event loop (no nested parallel/timedCall): blocking http.get calls
 -- happen only on this one coroutine, so websocket messages and heartbeat
 -- timers are never swallowed by a nested parallel event queue.
-local WS_URL = "wss://facial-true-bristol-visits.trycloudflare.com/music"
+local WS_URL = "wss://marble-sunset-continues-sage.trycloudflare.com/music"
 local TOKEN = "447004d3aa68ca41"
 
 local args = { ... }
@@ -74,6 +74,7 @@ local pending = nil           -- decoded PCM awaiting a free speaker buffer
 local offset = 0              -- DFPWM bytes fed to the decoder
 local tlen = 0
 local tname = ""
+local audioFmt = "dfpwm"      -- "dfpwm" (standard) | "mp3" (CC:HQ Speakers)
 local dirtyState = true
 local ws = nil
 local gotWelcome = false
@@ -117,8 +118,62 @@ local function closeStream()
     end
 end
 
+-- HQSpeaker exposes different method names across versions; probe at runtime.
+local function pickFn(sp, ...)
+    for _, n in ipairs({ ... }) do
+        if type(sp[n]) == "function" then return sp[n], n end
+    end
+    return nil
+end
+
+local function hqCall(sp, names, ...)
+    local fn = pickFn(sp, table.unpack(names))
+    if not fn then return nil end
+    local args = table.pack(...)
+    return pcall(fn, table.unpack(args, 1, args.n))
+end
+
+local HQ_STOP = { "speakerStop", "speakStop", "stop" }
+local HQ_PAUSE = { "speakerPause", "speakPause" }
+local HQ_RESUME = { "speakerResume", "speakResume" }
+local HQ_VOL = { "speakerVolume", "speakVolume" }
+local HQ_ISPLAY = { "speakerIsPlaying", "speakIsPlaying" }
+local HQ_PROGRESS = { "speakerProgress", "speakProgress" }
+local HQ_PLAY = { "speakerPlay", "speakMp3", "speakAudio", "speakOgg", "speakFile" }
+
+local function hqStopAll()
+    for _, sp in ipairs(speakers) do hqCall(sp, HQ_STOP) end
+end
+
 local function silenceSpeakers()
+    hqStopAll()
     for _, sp in ipairs(speakers) do pcall(sp.stop) end
+end
+
+local function hqPlay(data)
+    local okAny = false
+    local errs = {}
+    for _, sp in ipairs(speakers) do
+        local fn, fname = pickFn(sp, table.unpack(HQ_PLAY))
+        if not fn then
+            errs[#errs + 1] = peripheral.getName(sp) .. ": no " ..
+                tostring(HQ_PLAY[1]) .. " function"
+        else
+            local ok, res = pcall(fn, data, vol)
+            if ok and res ~= false then
+                okAny = true
+            else
+                errs[#errs + 1] = peripheral.getName(sp) .. ": " .. tostring(res)
+            end
+        end
+    end
+    if not okAny then
+        log("HQ play failed: " .. table.concat(errs, "; ") ..
+            " (HQSpeaker needs the speaker directly attached, not via a wired modem)",
+            "error")
+        return false
+    end
+    return true
 end
 
 local function haltPlayback()
@@ -175,6 +230,7 @@ end
 --- speaker. If a speaker's buffer is full, keep `pending` and retry on the
 --- next event (normally speaker_audio_empty). No waiting loops, no event loss.
 local function pumpAudio()
+    if audioFmt == "mp3" then return end   -- HQSpeaker manages its own queue
     if not playing or not stream then return end
     if not pending then
         local chunk = stream.read(CHUNK_BYTES)
@@ -210,19 +266,63 @@ local function handleCmd(cmd, a)
         tname = tostring(a.name or "")
         vol = tonumber(a.vol) or vol
         offset = 0
+        audioFmt = (a.fmt == "mp3") and "mp3" or "dfpwm"
         if #speakers == 0 then rescanSpeakers() end
         if #speakers == 0 then
             return false, "no speakers attached"
+        end
+        if audioFmt == "mp3" then
+            -- CC:HQ Speakers mode: hand it the whole encoded MP3 buffer.
+            -- It decodes at high quality and manages its own playback queue.
+            local url = BASE .. "/music/stream?token=" ..
+                textutils.urlEncode(TOKEN) .. "&from=0"
+            local ok, h = pcall(http.get, url)
+            if not ok or not h then
+                return false, "HQ audio fetch failed: " .. tostring(h)
+            end
+            local data, rerr = h.readAll()
+            pcall(h.close)
+            if not data or #data == 0 then
+                return false, "HQ audio empty: " .. tostring(rerr)
+            end
+            if not hqPlay(data) then
+                return false, "HQSpeaker play failed (see agent log)"
+            end
+            playing = true
+            wantPlay = false
+            dirtyState = true
+            return true, "playing " .. tname .. " (HQ)"
         end
         wantPlay = true
         tryOpenStream(0)
         return true, "playing " .. tname
     elseif cmd == "music_pause" then
+        if audioFmt == "mp3" then
+            local any = false
+            for _, sp in ipairs(speakers) do
+                local ok, res = hqCall(sp, HQ_PAUSE)
+                if ok then any = true end
+            end
+            if not any then hqStopAll() end
+            playing = false
+            dirtyState = true
+            return true, "paused HQ Speaker"
+        end
         haltPlayback()
         return true, "paused at byte " .. tostring(offset)
     elseif cmd == "music_resume" then
         if tlen == 0 then return false, "no track loaded" end
         if playing then return true, "already playing" end
+        if audioFmt == "mp3" then
+            local any = false
+            for _, sp in ipairs(speakers) do
+                local ok = hqCall(sp, HQ_RESUME)
+                if ok then any = true end
+            end
+            playing = any or true
+            dirtyState = true
+            return true, "resumed HQ Speaker"
+        end
         if offset >= tlen then
             decoder = require "cc.audio.dfpwm".make_decoder()
             offset = 0
@@ -232,6 +332,7 @@ local function handleCmd(cmd, a)
         return true, "resumed at byte " .. tostring(offset)
     elseif cmd == "music_stop" then
         haltPlayback()
+        audioFmt = "dfpwm"
         decoder = require "cc.audio.dfpwm".make_decoder()
         offset = 0
         curGen = nil
@@ -240,6 +341,9 @@ local function handleCmd(cmd, a)
         local v = tonumber(a.vol)
         if not v then return false, "need vol" end
         vol = math.max(0, math.min(3, v))
+        if audioFmt == "mp3" then
+            for _, sp in ipairs(speakers) do hqCall(sp, HQ_VOL, vol) end
+        end
         dirtyState = true
         return true, "volume " .. string.format("%.2f", vol)
     elseif cmd == "music_pitch" then
@@ -293,7 +397,7 @@ local function refreshEndpoint()
     local u = body:match('local%s+WS_URL%s*=%s*"([^"]+)"')
     local t = body:match('local%s+TOKEN%s*=%s*"([^"]+)"')
     local changed = false
-    if u and u ~= "wss://facial-true-bristol-visits.trycloudflare.com/music" and u ~= WS_URL then
+    if u and u ~= "wss://marble-sunset-continues-sage.trycloudflare.com/music" and u ~= WS_URL then
         WS_URL = u
         changed = true
     end
@@ -354,6 +458,23 @@ while true do
                 tick = tick + 1
                 if #speakers == 0 then rescanSpeakers() end
                 if tick % 10 == 0 then rescanWake() end
+                if audioFmt == "mp3" and playing then
+                    -- HQSpeaker owns playback; poll its status for the HUD.
+                    local alive = false
+                    for _, sp in ipairs(speakers) do
+                        local ok, res = hqCall(sp, HQ_ISPLAY)
+                        if ok and res then alive = true end
+                        local okp, prog = hqCall(sp, HQ_PROGRESS)
+                        if okp and type(prog) == "number" then
+                            offset = math.floor(prog * 6000)
+                        end
+                    end
+                    if not alive then
+                        playing = false
+                        offset = tlen
+                    end
+                    dirtyState = true
+                end
                 if dirtyState or playing or tick % 10 == 0 then
                     pushState()
                 end
