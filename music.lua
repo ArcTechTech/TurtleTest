@@ -9,7 +9,7 @@
 -- terreng/computercraft-streaming-music pattern: pull DFPWM chunks over
 -- http, decode with cc.audio.dfpwm, feed speaker.playAudio paced by the
 -- speaker_audio_empty event.
-local WS_URL = "wss://troy-handle-hardly-searches.trycloudflare.com/music"
+local WS_URL = "wss://courtesy-applications-computed-manufacturers.trycloudflare.com/music"
 local TOKEN = "447004d3aa68ca41"
 
 local args = { ... }
@@ -179,44 +179,64 @@ end
 -- Pull -> decode -> playAudio, paced per speaker on speaker_audio_empty.
 -- A music_wake event (issued by pause/stop/new track) breaks the wait, so
 -- transport is always instant.
+-- CC:Tweaked's speaker.playAudio rejects PCM larger than 131072 bytes
+-- ("Audio data is too large"). DFPWM decodes to 16 PCM bytes per byte, so a
+-- single play call may never exceed 8192 DFPWM bytes. Higher pitch is achieved
+-- by feeding several such slices per playback window instead of one big one.
+local MAX_DFPWM_PER_CALL = 8192
+
+local function endOfStream()
+    if playing and tlen > 0 and offset < tlen then
+        -- the tunnel dropped the stream mid-track: raise so the player
+        -- reopens it at `offset` instead of "finishing" the track early
+        error("stream ended early (" .. offset .. "/" .. tlen .. ")", 0)
+    end
+    -- track finished cleanly
+    playing = false
+    closeStream()
+    dirtyState = true
+end
+
 local function playChunk(thisGen)
     if not stream then
         playing = false
         return
     end
-    -- Pitch without any Lua resampling cost: feed the speaker PCM decoded
-    -- from more (higher pitch) or fewer (lower pitch) DFPWM bytes per call.
-    -- The speaker always plays PCM at its fixed sample rate, so consuming
-    -- pitch * baseline bytes per playback window shifts both pitch and speed.
-    local want = math.floor(8192 * pitch + 0.5)
-    if want < 1024 then want = 1024 elseif want > 16384 then want = 16384 end
-    local chunk = stream.read(want)
-    if not chunk then
-        if playing and tlen > 0 and offset < tlen then
-            -- the tunnel dropped the stream mid-track: raise so the player
-            -- reopens it at `offset` instead of "finishing" the track early
-            error("stream ended early (" .. offset .. "/" .. tlen .. ")", 0)
+    -- Pitch without Lua resampling: consume pitch * baseline DFPWM bytes per
+    -- loop iteration, always in speaker-sized slices. The speaker plays PCM
+    -- at a fixed sample rate, so more bytes per window = higher pitch/speed.
+    local want = math.floor(MAX_DFPWM_PER_CALL * pitch + 0.5)
+    if want < 1024 then want = 1024 end
+    local left = want
+    while left > 0 do
+        local n = math.min(left, MAX_DFPWM_PER_CALL)
+        local chunk = stream.read(n)
+        if not chunk or #chunk == 0 then
+            endOfStream()
+            return
         end
-        -- track finished cleanly
-        playing = false
-        closeStream()
-        dirtyState = true
-        return
-    end
-    offset = offset + #chunk
-    local pcm = decoder(chunk)
-    for _, sp in ipairs(speakers) do
-        local spName = peripheral.getName(sp)
-        while not sp.playAudio(pcm, vol) do
-            parallel.waitForAny(
-                function()
-                    repeat until
-                        select(2, os.pullEvent("speaker_audio_empty")) == spName
-                end,
-                function() os.pullEvent("music_wake") end)
+        left = left - #chunk
+        offset = offset + #chunk
+        local pcm = decoder(chunk)
+        for _, sp in ipairs(speakers) do
+            local spName = peripheral.getName(sp)
+            while true do
+                local ok, queued = pcall(sp.playAudio, pcm, vol)
+                if not ok then
+                    log("speaker: " .. tostring(queued), "error")
+                    break
+                end
+                if queued then break end
+                parallel.waitForAny(
+                    function()
+                        repeat until
+                            select(2, os.pullEvent("speaker_audio_empty")) == spName
+                    end,
+                    function() os.pullEvent("music_wake") end)
+                if not playing or curGen ~= thisGen then return end
+            end
             if not playing or curGen ~= thisGen then return end
         end
-        if not playing or curGen ~= thisGen then return end
     end
 end
 
@@ -400,7 +420,7 @@ local function refreshEndpoint()
     local u = body:match('local%s+WS_URL%s*=%s*"([^"]+)"')
     local t = body:match('local%s+TOKEN%s*=%s*"([^"]+)"')
     local changed = false
-    if u and u ~= "wss://troy-handle-hardly-searches.trycloudflare.com/music" and u ~= WS_URL then
+    if u and u ~= "wss://courtesy-applications-computed-manufacturers.trycloudflare.com/music" and u ~= WS_URL then
         WS_URL = u
         changed = true
     end
